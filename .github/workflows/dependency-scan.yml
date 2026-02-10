@@ -1,0 +1,207 @@
+name: Dependency Scanning
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_call:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  pip-audit:
+    name: Python Dependency Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          cd backend
+          pip install -r requirements.txt 2>/dev/null || true
+          pip install pip-audit
+
+      - name: Run pip-audit
+        run: |
+          cd backend
+          pip-audit \
+            --format=json \
+            --output=../pip-audit-results.json \
+            --desc on \
+            || true
+        continue-on-error: true
+
+      - name: Convert to SARIF
+        run: |
+          python << 'EOF'
+          import json
+
+          try:
+              with open('pip-audit-results.json', 'r') as f:
+                  results = json.load(f)
+          except Exception:
+              results = {"dependencies": []}
+
+          sarif = {
+              "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
+              "version": "2.1.0",
+              "runs": [{
+                  "tool": {
+                      "driver": {
+                          "name": "pip-audit",
+                          "version": "2.0.0",
+                          "rules": []
+                      }
+                  },
+                  "results": []
+              }]
+          }
+
+          rules_map = {}
+          for dep in results.get("dependencies", []):
+              for vuln in dep.get("vulns", []):
+                  rule_id = vuln.get("id", "UNKNOWN")
+                  if rule_id not in rules_map:
+                      rules_map[rule_id] = {
+                          "id": rule_id,
+                          "name": rule_id,
+                          "shortDescription": {"text": f"Vulnerability in {dep.get('name', 'unknown')}"},
+                          "fullDescription": {"text": vuln.get("description", "No description available")},
+                          "defaultConfiguration": {"level": "error"}
+                      }
+                      sarif["runs"][0]["tool"]["driver"]["rules"].append(rules_map[rule_id])
+
+                  sarif["runs"][0]["results"].append({
+                      "ruleId": rule_id,
+                      "level": "error",
+                      "message": {"text": f"{dep.get('name')} {dep.get('version')}: {vuln.get('description', 'N/A')}"},
+                      "locations": [{
+                          "physicalLocation": {
+                              "artifactLocation": {"uri": "backend/requirements.txt"},
+                              "region": {"startLine": 1}
+                          }
+                      }]
+                  })
+
+          with open('pip-audit-results.sarif', 'w') as f:
+              json.dump(sarif, f, indent=2)
+          EOF
+
+      - name: Upload SARIF to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        continue-on-error: true
+        with:
+          sarif_file: pip-audit-results.sarif
+          category: pip-audit
+
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pip-audit-results
+          path: |
+            pip-audit-results.json
+            pip-audit-results.sarif
+          retention-days: 30
+
+  npm-audit:
+    name: Node.js Dependency Audit
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Run npm audit
+        run: |
+          npm audit --json > ../npm-audit-results.json || true
+        continue-on-error: true
+
+      - name: Convert to SARIF
+        run: |
+          cd ..
+          cat << 'EOF' > convert-npm-audit.js
+          const fs = require('fs');
+          let auditData;
+          try {
+            auditData = JSON.parse(fs.readFileSync('npm-audit-results.json', 'utf8'));
+          } catch (e) {
+            auditData = { vulnerabilities: {} };
+          }
+          const sarif = {
+            "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [{
+              "tool": { "driver": { "name": "npm-audit", "version": "10.0.0", "rules": [] } },
+              "results": []
+            }]
+          };
+          const severityMap = { 'critical': 'error', 'high': 'error', 'moderate': 'warning', 'low': 'note' };
+          const rulesMap = {};
+          const vulns = auditData.vulnerabilities || {};
+          for (const [pkgName, vuln] of Object.entries(vulns)) {
+            const via = vuln.via || [];
+            for (const v of via) {
+              if (typeof v === 'object') {
+                const ruleId = v.source?.toString() || `npm-${pkgName}`;
+                if (!rulesMap[ruleId]) {
+                  rulesMap[ruleId] = {
+                    id: ruleId, name: v.name || pkgName,
+                    shortDescription: { text: v.title || `Vulnerability in ${pkgName}` },
+                    defaultConfiguration: { level: severityMap[v.severity] || 'warning' }
+                  };
+                  sarif.runs[0].tool.driver.rules.push(rulesMap[ruleId]);
+                }
+                sarif.runs[0].results.push({
+                  ruleId, level: severityMap[v.severity] || 'warning',
+                  message: { text: `${pkgName}@${vuln.range}: ${v.title || 'Vulnerability'}` },
+                  locations: [{ physicalLocation: { artifactLocation: { uri: 'frontend/package.json' }, region: { startLine: 1 } } }]
+                });
+              }
+            }
+          }
+          fs.writeFileSync('npm-audit-results.sarif', JSON.stringify(sarif, null, 2));
+          EOF
+          node convert-npm-audit.js
+
+      - name: Upload SARIF to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        continue-on-error: true
+        with:
+          sarif_file: npm-audit-results.sarif
+          category: npm-audit
+
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: npm-audit-results
+          path: |
+            npm-audit-results.json
+            npm-audit-results.sarif
+          retention-days: 30
