@@ -1,0 +1,137 @@
+name: Security Scan Orchestration
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      upload_to_defectdojo:
+        description: 'Upload results to DefectDojo'
+        required: false
+        default: 'false'
+        type: boolean
+
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+
+jobs:
+  secret-scan:
+    name: Secret Scanning
+    uses: ./.github/workflows/secret-scan.yml
+    secrets: inherit
+
+  sast:
+    name: SAST Scanning
+    uses: ./.github/workflows/sast.yml
+    secrets: inherit
+
+  dependency-scan:
+    name: Dependency Scanning
+    uses: ./.github/workflows/dependency-scan.yml
+    secrets: inherit
+
+  container-scan:
+    name: Container Scanning
+    needs: [sast]
+    uses: ./.github/workflows/container-scan.yml
+    secrets: inherit
+
+  aggregate-results:
+    name: Aggregate Security Results
+    runs-on: ubuntu-latest
+    needs: [secret-scan, sast, dependency-scan, container-scan]
+    if: always()
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: security-results
+
+      - name: Create summary report
+        run: |
+          echo "# Security Scan Summary" > security-summary.md
+          echo "" >> security-summary.md
+          echo "**Run Date:** $(date -u)" >> security-summary.md
+          echo "**Commit:** ${{ github.sha }}" >> security-summary.md
+          echo "**Branch:** ${{ github.ref_name }}" >> security-summary.md
+          echo "" >> security-summary.md
+          echo "## Scan Results" >> security-summary.md
+          echo "" >> security-summary.md
+
+          for sarif in security-results/*/*.sarif; do
+            if [ -f "$sarif" ]; then
+              tool_name=$(basename $(dirname "$sarif"))
+              count=$(jq '.runs[0].results | length' "$sarif" 2>/dev/null || echo "0")
+              echo "- **$tool_name**: $count findings" >> security-summary.md
+            fi
+          done
+
+          cat security-summary.md
+
+      - name: Upload summary
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-summary
+          path: security-summary.md
+          retention-days: 90
+
+      - name: Upload to DefectDojo
+        if: ${{ github.event.inputs.upload_to_defectdojo == 'true' || github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        env:
+          DEFECTDOJO_URL: ${{ vars.DEFECTDOJO_URL }}
+          DEFECTDOJO_API_KEY: ${{ secrets.DEFECTDOJO_API_KEY }}
+          DEFECTDOJO_ENGAGEMENT_ID: ${{ vars.DEFECTDOJO_ENGAGEMENT_ID }}
+        run: |
+          if [ -z "$DEFECTDOJO_URL" ] || [ -z "$DEFECTDOJO_API_KEY" ]; then
+            echo "DefectDojo not configured. Skipping upload."
+            exit 0
+          fi
+
+          for sarif in security-results/*/*.sarif; do
+            if [ -f "$sarif" ]; then
+              tool_name=$(basename $(dirname "$sarif"))
+              echo "Uploading $tool_name results..."
+              curl -s -X POST "$DEFECTDOJO_URL/api/v2/import-scan/" \
+                -H "Authorization: Token $DEFECTDOJO_API_KEY" \
+                -F "engagement=$DEFECTDOJO_ENGAGEMENT_ID" \
+                -F "scan_type=SARIF" \
+                -F "file=@$sarif" \
+                -F "active=true" \
+                -F "verified=false" || true
+            fi
+          done
+
+  pr-comment:
+    name: Post PR Summary
+    runs-on: ubuntu-latest
+    needs: [aggregate-results]
+    if: github.event_name == 'pull_request'
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Download summary
+        uses: actions/download-artifact@v4
+        with:
+          name: security-summary
+
+      - name: Comment on PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const summary = fs.readFileSync('security-summary.md', 'utf8');
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: summary
+            });
